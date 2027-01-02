@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# neuroUI setup GUI: auto-installs its own deps, zenity checklist -> pkexec -> task runner
+# neuroUI setup: auto-installs its own deps, checks for a display,
+# offers a desktop install if none, then runs the zenity checklist -> pkexec -> task runner
 set -euo pipefail
 SELF="$(readlink -f "$0")"
 
@@ -97,14 +98,41 @@ if [[ $EUID -ne 0 ]]; then
     if command -v pkexec >/dev/null; then ELEV=(pkexec); else ELEV=(sudo); fi
     "${ELEV[@]}" env DEBIAN_FRONTEND=noninteractive sh -c \
       'apt-get update && apt-get install -y "$@"' _ "${missing_pkgs[@]}"
-    exec "$SELF" "$@"
+    exec bash "$SELF" "$@"
   fi
+fi
 
-  if [[ -z "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" ]]; then
-    echo "No graphical session detected (DISPLAY/WAYLAND_DISPLAY unset)." >&2
-    echo "Run this from your desktop session, or use the CLI: sudo bash $SELF --run brand apps graphics" >&2
+# ---------- display check / desktop fallback (non-root) ----------
+has_display() { [[ -n "${DISPLAY:-}" || -n "${WAYLAND_DISPLAY:-}" ]]; }
+
+if [[ $EUID -ne 0 ]] && ! has_display; then
+  if [[ ! -t 0 ]]; then
+    echo "No graphical session and no terminal to ask. Run this from a TTY." >&2
     exit 1
   fi
+
+  echo "No graphical session found."
+  echo "  1) Install a desktop now (needs sudo). Reboot, log in, then run this again."
+  echo "  2) Run the setup in the terminal without the GUI."
+  echo "  3) Quit"
+  read -rp "Choice [1-3]: " choice
+
+  case "$choice" in
+    1)
+      read -rp "Desktop package (e.g. kde-plasma-desktop, task-xfce-desktop): " desk_pkg
+      [[ -n "$desk_pkg" ]] || { echo "No package given." >&2; exit 1; }
+      sudo env DEBIAN_FRONTEND=noninteractive apt-get update
+      sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y "$desk_pkg" sddm
+      sudo systemctl set-default graphical.target
+      echo "Desktop installed. Reboot, log in, then run: bash $SELF"
+      exit 0
+      ;;
+    2)
+      echo "Run: sudo bash $SELF --run brand apps graphics"
+      exit 0
+      ;;
+    *) exit 0 ;;
+  esac
 fi
 
 # ---------- GUI ----------
@@ -120,6 +148,6 @@ CHOICES="$(zenity --list --checklist \
 
 [[ -n "$CHOICES" ]] || exit 0
 
-pkexec "$SELF" --run $CHOICES 2>&1 | \
+pkexec bash "$SELF" --run $CHOICES 2>&1 | \
   zenity --text-info --title="neuroUI Setup Log" \
          --width=760 --height=480 --font="monospace 10" 2>/dev/null || true
