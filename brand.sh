@@ -1,180 +1,120 @@
 #!/usr/bin/env bash
-# neuroUI-brand.sh
-# Applies neuroUI OS branding while preserving Debian / Arch / base distro identity
-# Run with sudo!
-
+# neuroUI setup GUI: auto-installs its own deps, zenity checklist -> pkexec -> task runner
 set -euo pipefail
+SELF="$(readlink -f "$0")"
 
-if [ "${EUID:-$(id -u)}" -ne 0 ]; then
-  echo ":: Please run as sudo! (◕‿◕✿)"
-  exit 1
+# ---------- config ----------
+ICON_URL="https://raw.githubusercontent.com/neuroticorchid/an-empty-repository/main/neuroUI/icon.png"
+HOME_URL_NEURO="https://orchidsheart.vercel.app/neuroUI"
+DEB_KARAOKE="https://github.com/AferilVT/neuro-karaoke-wrapper/releases/latest/download/Neuro.Karaoke.Player-x86_64.deb"
+DEB_OPENTUBEX="https://github.com/OpenTubeX/OpenTubeX/releases/download/v0.39.2-beta/opentubex_0.39.2_beta_amd64.deb"
+OSU_URL="https://github.com/ppy/osu/releases/download/2026.1231.0-lazer/osu.AppImage"
+
+# ---------- tasks (run as root) ----------
+task_brand() {
+  local icon="$WORK/icon.png"
+  curl -fsSL "$ICON_URL" -o "$icon"
+  install -Dm644 "$icon" /usr/share/icons/hicolor/256x256/apps/neuroui.png
+  install -Dm644 "$icon" /usr/share/pixmaps/neuroui-logo.png
+  command -v gtk-update-icon-cache >/dev/null && \
+    gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+
+  local osr; osr="$(readlink -f /etc/os-release)"
+  set_kv() {
+    if grep -q "^$1=" "$osr"; then sed -i "s|^$1=.*|$1=\"$2\"|" "$osr"
+    else echo "$1=\"$2\"" >> "$osr"; fi
+  }
+  set_kv HOME_URL "$HOME_URL_NEURO"
+  set_kv LOGO "neuroui"
+}
+
+task_graphics() {
+  for f in /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list; do
+    [[ -f "$f" ]] || continue
+    sed -i -E '/^Components:/ { /non-free-firmware/! s/^Components:(.*)$/Components:\1 contrib non-free non-free-firmware/ }' "$f"
+    sed -i -E '/^deb /{/non-free-firmware/! s/(main)/\1 contrib non-free non-free-firmware/}' "$f"
+  done
+  apt-get update
+  apt-get install -y "linux-headers-$(dpkg --print-architecture)" \
+    firmware-misc-nonfree nvidia-driver nvidia-smi
+  dkms autoinstall || true
+  update-initramfs -u -k all
+}
+
+task_apps() {
+  curl -fL --retry 3 -o "$WORK/karaoke.deb"   "$DEB_KARAOKE"
+  curl -fL --retry 3 -o "$WORK/opentubex.deb" "$DEB_OPENTUBEX"
+  curl -fL --retry 3 -o "$WORK/osu.AppImage"  "$OSU_URL"
+
+  apt-get install -y libfuse2t64 ca-certificates "$WORK/karaoke.deb" "$WORK/opentubex.deb"
+
+  install -d /opt/osu-lazer
+  install -m755 "$WORK/osu.AppImage" /opt/osu-lazer/osu.AppImage
+  ln -sf /opt/osu-lazer/osu.AppImage /usr/local/bin/osu-lazer
+  cat > /usr/share/applications/osu-lazer.desktop <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=osu! (lazer)
+Exec=/opt/osu-lazer/osu.AppImage %U
+Icon=applications-games
+Categories=Game;
+Terminal=false
+EOF
+  update-desktop-database /usr/share/applications 2>/dev/null || true
+}
+
+# ---------- root runner (invoked via pkexec or sudo) ----------
+if [[ "${1:-}" == "--run" ]]; then
+  shift
+  [[ $EUID -eq 0 ]] || { echo "must run as root" >&2; exit 1; }
+  export DEBIAN_FRONTEND=noninteractive
+  WORK="$(mktemp -d)"
+  trap 'rm -rf "$WORK"' EXIT
+  for t in "$@"; do
+    echo "== running: $t"
+    "task_$t"
+    echo "== done: $t"
+  done
+  echo "ALL TASKS FINISHED. Reboot to load the driver and branding."
+  exit 0
 fi
 
-BACKUP_DIR="/var/backups/neuroUI"
-OS_RELEASE="/etc/os-release"
-LSB_RELEASE="/etc/lsb-release"
-ICON_SRC="/tmp/neuroui-icon.png"
-ICON_DEST="/usr/share/pixmaps/neuroui.png"
-KDE_LOGO_DEST="/usr/share/plasma/look-and-feel/org.kde.breezedark.desktop/contents/assets/logo.png"
+# ---------- GUI dependency bootstrap (non-root) ----------
+if [[ $EUID -ne 0 ]]; then
+  NEEDED_PKGS=(zenity curl ca-certificates policykit-1)
+  missing_pkgs=()
+  for p in "${NEEDED_PKGS[@]}"; do
+    dpkg -s "$p" >/dev/null 2>&1 || missing_pkgs+=("$p")
+  done
 
-mkdir -p "$BACKUP_DIR"
+  if (( ${#missing_pkgs[@]} )); then
+    echo "Installing missing GUI dependencies: ${missing_pkgs[*]}"
+    if command -v pkexec >/dev/null; then ELEV=(pkexec); else ELEV=(sudo); fi
+    "${ELEV[@]}" env DEBIAN_FRONTEND=noninteractive sh -c \
+      'apt-get update && apt-get install -y "$@"' _ "${missing_pkgs[@]}"
+    exec "$SELF" "$@"
+  fi
 
-# --- Preserve original identity on first run ---
-if [ ! -f "$BACKUP_DIR/os-release.orig" ] && [ -e "$OS_RELEASE" ]; then
-  cp -L "$OS_RELEASE" "$BACKUP_DIR/os-release.orig"
-fi
-if [ ! -f "$BACKUP_DIR/lsb-release.orig" ] && [ -e "$LSB_RELEASE" ]; then
-  cp -L "$LSB_RELEASE" "$BACKUP_DIR/lsb-release.orig"
-fi
-
-# Read base distro from backup first (so re-runs don't see "neuroUI")
-BASE_ID=""
-BASE_ID_LIKE=""
-BASE_VERSION_CODENAME=""
-BASE_PRETTY_NAME=""
-
-if [ -f "$BACKUP_DIR/os-release.orig" ]; then
-  # shellcheck disable=SC1091
-  . "$BACKUP_DIR/os-release.orig"
-  BASE_ID="${ID:-}"
-  BASE_ID_LIKE="${ID_LIKE:-}"
-  BASE_VERSION_CODENAME="${VERSION_CODENAME:-}"
-  BASE_PRETTY_NAME="${PRETTY_NAME:-}"
-fi
-
-# Fallback markers if os-release wasn't clear
-if [ -z "$BASE_ID" ] || [ "$BASE_ID" = "neuroui" ]; then
-  if [ -f /etc/debian_version ]; then
-    BASE_ID="debian"
-  elif [ -f /etc/arch-release ]; then
-    BASE_ID="arch"
-  else
-    BASE_ID="linux"
+  if [[ -z "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" ]]; then
+    echo "No graphical session detected (DISPLAY/WAYLAND_DISPLAY unset)." >&2
+    echo "Run this from your desktop session, or use the CLI: sudo bash $SELF --run brand apps graphics" >&2
+    exit 1
   fi
 fi
 
-case "$BASE_ID" in
-  debian|ubuntu|mint|pop)
-    FAMILY="debian"
-    OUT_ID="debian"
-    OUT_ID_LIKE="debian"
-    BASE_LABEL="Debian GNU/Linux"
-    DOC_URL="https://www.debian.org/doc/"
-    SUPPORT_URL="https://www.debian.org/support/"
-    BUILD_ID="${BASE_VERSION_CODENAME:-trixie}"
-    ANSI_COLOR="1;31"
-    ;;
-  arch|endeavouros|manjaro|cachyos)
-    FAMILY="arch"
-    OUT_ID="arch"
-    OUT_ID_LIKE="arch"
-    BASE_LABEL="Arch Linux"
-    DOC_URL="https://wiki.archlinux.org/"
-    SUPPORT_URL="https://bbs.archlinux.org/"
-    BUILD_ID="rolling"
-    ANSI_COLOR="38;2;23;147;209"
-    ;;
-  *)
-    FAMILY="other"
-    OUT_ID="${BASE_ID}"
-    OUT_ID_LIKE="${BASE_ID_LIKE:-$BASE_ID}"
-    BASE_LABEL="${BASE_PRETTY_NAME:-$BASE_ID}"
-    DOC_URL="https://orchidneurons.neocities.org"
-    SUPPORT_URL="https://github.com/neuroticorchid"
-    BUILD_ID="${BASE_VERSION_CODENAME:-rolling}"
-    ANSI_COLOR="38;2;23;147;209"
-    ;;
-esac
+# ---------- GUI ----------
+CHOICES="$(zenity --list --checklist \
+  --title="neuroUI Setup" \
+  --text="Choose what to apply:" \
+  --width=520 --height=300 \
+  --column="Pick" --column="ID" --column="Task" \
+  --hide-column=2 --print-column=2 --separator=" " \
+  TRUE  brand    "Branding: distro icon + website" \
+  TRUE  apps     "Apps: Neuro Karaoke, OpenTubeX, osu! lazer" \
+  FALSE graphics "Graphics: NVIDIA driver + kernel headers")" || exit 0
 
-echo ":: Detected base family: $FAMILY (ID=$OUT_ID)"
-echo ":: Fetching neuroUI icon from GitHub..."
-curl -fsSL "https://raw.githubusercontent.com/neuroticorchid/an-empty-repository/main/neuroUI/icon.png" -o "$ICON_SRC"
+[[ -n "$CHOICES" ]] || exit 0
 
-echo ":: Applying neuroUI branding..."
-
-# --- /etc/os-release (keep real symlink target if present) ---
-OS_TARGET="$(readlink -f "$OS_RELEASE" 2>/dev/null || echo "$OS_RELEASE")"
-cat <<EOF > "$OS_TARGET"
-NAME="neuroUI"
-PRETTY_NAME="neuroUI (${BASE_LABEL})"
-ID=${OUT_ID}
-ID_LIKE=${OUT_ID_LIKE}
-BUILD_ID=${BUILD_ID}
-ANSI_COLOR="${ANSI_COLOR}"
-HOME_URL="https://orchidneurons.neocities.org"
-DOCUMENTATION_URL="${DOC_URL}"
-SUPPORT_URL="${SUPPORT_URL}"
-BUG_REPORT_URL="https://github.com/neuroticorchid"
-LOGO=neuroui
-EOF
-
-# --- /etc/lsb-release ---
-cat <<EOF > "$LSB_RELEASE"
-DISTRIB_ID=neuroUI
-DISTRIB_RELEASE=${BUILD_ID}
-DISTRIB_DESCRIPTION="neuroUI (based on ${BASE_LABEL})"
-EOF
-
-# --- Copy icon ---
-cp "$ICON_SRC" "$ICON_DEST"
-echo ":: Icon copied to $ICON_DEST"
-
-# --- KDE About This System logo ---
-if [ -f "$KDE_LOGO_DEST" ]; then
-  cp "$ICON_SRC" "$KDE_LOGO_DEST"
-  echo ":: KDE logo replaced"
-else
-  echo ":: KDE logo path not found, skipping (non-critical)"
-fi
-
-# --- Global Command Availability (safe non-recursive wrapper) ---
-echo ":: Setting up 'neuroui' command globally..."
-
-cat <<'EOF' > /usr/local/bin/neuroui
-#!/usr/bin/env bash
-set -euo pipefail
-
-if [ -x "${HOME}/.local/bin/neuroUI-setup" ]; then
-  exec "${HOME}/.local/bin/neuroUI-setup" "$@"
-fi
-
-echo "neuroUI CLI: no local neuroUI-setup binary found at ~/.local/bin/neuroUI-setup"
-echo "Usage: neuroui [status|intel|nvidia|setup]"
-EOF
-chmod 0755 /usr/local/bin/neuroui
-
-FISH_FUNC_DIR="/etc/fish/functions"
-if [ -d /etc/fish ] || command -v fish >/dev/null 2>&1; then
-  mkdir -p "$FISH_FUNC_DIR"
-  cat <<'EOF' > "$FISH_FUNC_DIR/neuroui.fish"
-function neuroui
-    /usr/local/bin/neuroui $argv
-end
-EOF
-fi
-
-cat <<'EOF' > /etc/profile.d/neuroui.sh
-neuroui() {
-    /usr/local/bin/neuroui "$@"
-}
-EOF
-chmod 0644 /etc/profile.d/neuroui.sh
-
-# --- fastfetch hint ---
-REAL_USER="${SUDO_USER:-${USER:-root}}"
-USER_HOME="$(getent passwd "$REAL_USER" | cut -d: -f6 || true)"
-FASTFETCH_CONFIG="${USER_HOME}/.config/fastfetch/config.jsonc"
-
-if [ -n "$USER_HOME" ] && [ -f "$FASTFETCH_CONFIG" ]; then
-  echo ""
-  echo ":: fastfetch config detected for $REAL_USER!"
-  echo "    Add this to your config.jsonc to use the neuroUI icon:"
-  echo '    "logo": { "source": "/usr/share/pixmaps/neuroui.png", "type": "kitty" }'
-fi
-
-rm -f "$ICON_SRC"
-
-echo ""
-echo ":: neuroUI branding applied for $FAMILY! (◕‿◕✿)"
-echo ":: Backups saved in $BACKUP_DIR"
-echo ":: Reboot or re-login to see changes."
+pkexec "$SELF" --run $CHOICES 2>&1 | \
+  zenity --text-info --title="neuroUI Setup Log" \
+         --width=760 --height=480 --font="monospace 10" 2>/dev/null || true
