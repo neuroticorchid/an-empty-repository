@@ -81,13 +81,18 @@ fi
 
 # ---------- GUI dependency bootstrap (non-root) ----------
 if [[ $EUID -ne 0 ]]; then
-  NEEDED_PKGS=(zenity curl ca-certificates policykit-1)
+  NEEDED_PKGS=(zenity curl ca-certificates polkitd pkexec)
   missing_pkgs=()
   for p in "${NEEDED_PKGS[@]}"; do
     dpkg -s "$p" >/dev/null 2>&1 || missing_pkgs+=("$p")
   done
 
   if (( ${#missing_pkgs[@]} )); then
+    if [[ ! -f "$SELF" ]]; then
+      echo "Script is running from a pipe and can't restart itself." >&2
+      echo "Save it first: curl -fsSL URL -o brand.sh && bash brand.sh" >&2
+      exit 1
+    fi
     echo "Installing missing GUI dependencies: ${missing_pkgs[*]}"
     if command -v pkexec >/dev/null; then ELEV=(pkexec); else ELEV=(sudo); fi
     "${ELEV[@]}" env DEBIAN_FRONTEND=noninteractive sh -c \
