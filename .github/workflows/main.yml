@@ -1,0 +1,28 @@
+name: Release neuroUI-setup with SHA-256
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Generate SHA-256 checksum
+        run: |
+          sha256sum neuroUI-setup.sh > neuroUI-setup.sh.sha256
+          cat neuroUI-setup.sh.sha256
+
+      - name: Create GitHub Release and upload assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            neuroUI-setup.sh
+            neuroUI-setup.sh.sha256
